@@ -142,6 +142,12 @@ pub struct Osc94Printer {
     supported: bool,
 }
 
+impl Default for Osc94Printer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Osc94Printer {
     pub fn new() -> Self {
         Self {
