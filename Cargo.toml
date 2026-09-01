@@ -50,3 +50,4 @@ zipunsplitlib = { git = "https://github.com/chenxiaolong/zipunsplit.git", tag = 
 
 [dev-dependencies]
 hex-literal = "1.0.0"
+rustls = { version = "0.23.36", features = ["ring"], default-features = false }

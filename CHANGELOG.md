@@ -10,6 +10,7 @@
 ### Unreleased
 
 * Split the crate into a library and a binary so that other frontends can reuse the client, downloader, and verifier
+* Allow the downloader to keep archives in a separate working directory from the output
 
 ### Version 1.3.0
 

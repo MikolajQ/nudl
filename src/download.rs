@@ -30,7 +30,7 @@ use zipunsplitlib::{
 
 use crate::{
     cancel::{CancelOnDrop, check_cancel},
-    client::{self, CarInfo, FirmwareInfo, NuClient},
+    client::{self, CarInfo, FileInfo, FirmwareInfo, NuClient},
     progress::{THROTTLE_DELAY, ThrottledProgress},
     version::VersionInfo,
 };
@@ -119,7 +119,15 @@ impl Opener for SubdirOpener {
 }
 
 pub struct Downloader {
-    directory: Arc<Dir>,
+    /// Katalog, w którym ma wylądować gotowe oprogramowanie.
+    output: Arc<Dir>,
+    /// Katalog na pobrane archiwa. `None` znaczy „ten sam co wynik”.
+    ///
+    /// Rozdzielenie ich ma sens, gdy celem jest wolny nośnik wymienny:
+    /// archiwa lądują wtedy na szybkim dysku, a na nośnik trafia wyłącznie
+    /// rozpakowany wynik. Zapisów na nośnik jest przez to o połowę mniej,
+    /// a rozpakowywanie nakłada się w czasie z pobieraniem kolejnych archiwów.
+    work: Option<Arc<Dir>>,
     client: Arc<NuClient>,
     car: Arc<CarInfo>,
     firmware: Arc<FirmwareInfo>,
@@ -130,8 +138,59 @@ pub struct Downloader {
 }
 
 impl Downloader {
+    /// Pobieranie, w którym archiwa i wynik leżą w tym samym katalogu.
     pub fn new(
         directory: Dir,
+        client: NuClient,
+        car: CarInfo,
+        firmware: FirmwareInfo,
+        concurrency: usize,
+        retries: u8,
+        keep_raw: bool,
+    ) -> (Self, mpsc::Receiver<ProgressMessage>) {
+        Self::build(
+            directory,
+            None,
+            client,
+            car,
+            firmware,
+            concurrency,
+            retries,
+            keep_raw,
+        )
+    }
+
+    /// Pobieranie z osobnym katalogiem roboczym na archiwa.
+    ///
+    /// Pliki niedzielone nie mają postaci archiwum — pobierają się wprost do
+    /// `output`, bo pobrany plik jest już plikiem docelowym.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_split(
+        output: Dir,
+        work: Dir,
+        client: NuClient,
+        car: CarInfo,
+        firmware: FirmwareInfo,
+        concurrency: usize,
+        retries: u8,
+        keep_raw: bool,
+    ) -> (Self, mpsc::Receiver<ProgressMessage>) {
+        Self::build(
+            output,
+            Some(work),
+            client,
+            car,
+            firmware,
+            concurrency,
+            retries,
+            keep_raw,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        output: Dir,
+        work: Option<Dir>,
         client: NuClient,
         car: CarInfo,
         firmware: FirmwareInfo,
@@ -142,7 +201,8 @@ impl Downloader {
         let (progress_tx, progress_rx) = mpsc::channel(2 * concurrency);
 
         let result = Self {
-            directory: Arc::new(directory),
+            output: Arc::new(output),
+            work: work.map(Arc::new),
             client: Arc::new(client),
             car: Arc::new(car),
             firmware: Arc::new(firmware),
@@ -155,6 +215,11 @@ impl Downloader {
         (result, progress_rx)
     }
 
+    /// Katalog, w którym lądują pobrane archiwa.
+    fn work_dir(&self) -> &Arc<Dir> {
+        self.work.as_ref().unwrap_or(&self.output)
+    }
+
     /// Write version info file to [`CarInfo::id`]`.ver`.
     fn write_version_file(directory: &Dir, car: &CarInfo, firmware: &FirmwareInfo) -> Result<()> {
         let path = format!("{}.ver", car.id);
@@ -165,8 +230,47 @@ impl Downloader {
             .with_context(|| format!("Failed to write file: {path}"))
     }
 
+    /// Otwiera podkatalog pliku. `Ok(None)` znaczy, że jeszcze nie istnieje.
+    fn open_file_dir(base: &Dir, file_info: &FileInfo) -> Result<Option<Dir>> {
+        let Some(name) = &file_info.directory else {
+            return Ok(None);
+        };
+
+        match base.open_dir(name) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("Failed to open directory: {name}")),
+        }
+    }
+
+    /// Otwiera podkatalog pliku, zakładając, że istnieje.
+    fn subdir_existing(base: &Arc<Dir>, file_info: &FileInfo) -> Result<Arc<Dir>> {
+        let Some(name) = &file_info.directory else {
+            return Ok(base.clone());
+        };
+
+        base.open_dir(name)
+            .map(Arc::new)
+            .with_context(|| format!("Failed to open directory: {name}"))
+    }
+
+    /// Otwiera podkatalog pliku, tworząc go w razie potrzeby.
+    fn subdir_created(base: &Arc<Dir>, file_info: &FileInfo) -> Result<Arc<Dir>> {
+        let Some(name) = &file_info.directory else {
+            return Ok(base.clone());
+        };
+
+        base.create_dir_all(name)
+            .with_context(|| format!("Failed to create directory: {name}"))?;
+
+        base.open_dir(name)
+            .map(Arc::new)
+            .with_context(|| format!("Failed to open directory: {name}"))
+    }
+
     fn compute_initial_state(
-        base_directory: &Dir,
+        output_base: &Dir,
+        work_base: &Dir,
         firmware: &FirmwareInfo,
         cancel_signal: &AtomicBool,
     ) -> Result<InitialState> {
@@ -181,40 +285,23 @@ impl Downloader {
 
             let remain = &mut dl_remain[f_i];
 
-            let owned_directory: Dir;
-            let directory = if let Some(name) = &file_info.directory {
-                match base_directory.open_dir(name) {
-                    Ok(d) => {
-                        owned_directory = d;
-                        &owned_directory
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        // No output file or split exists.
-                        for dl_i in 0..file_info.download_count() {
-                            dl_tasks.push_back(DownloadParams {
-                                file_index: f_i,
-                                download_index: dl_i,
-                                start_offset: 0,
-                            });
-
-                            *remain += 1;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(e).with_context(|| format!("Failed to open directory: {name}"));
-                    }
-                }
-            } else {
-                base_directory
+            // Plik wynikowy zawsze leży w katalogu docelowym. Brak podkatalogu
+            // znaczy tyle, że nic z tego pliku jeszcze nie powstało.
+            let owned_out = Self::open_file_dir(output_base, file_info)?;
+            let out_dir = match (&file_info.directory, &owned_out) {
+                (None, _) => Some(output_base),
+                (Some(_), Some(d)) => Some(d),
+                (Some(_), None) => None,
             };
 
-            if stat_if_exists(directory, Path::new(&file_info.name))?.is_some() {
-                // Downloaded and post-processed.
+            if let Some(out_dir) = out_dir
+                && stat_if_exists(out_dir, Path::new(&file_info.name))?.is_some()
+            {
+                // Pobrane i przetworzone.
                 dl_bytes += file_info.download_size();
                 pp_bytes += file_info.size;
 
-                // Make sure splits are cleaned up.
+                // Zostaje posprzątać archiwa.
                 if file_info.is_split() {
                     pp_tasks.push_back(PostProcessParams {
                         file_index: f_i,
@@ -225,28 +312,57 @@ impl Downloader {
                 continue;
             }
 
+            // Archiwa dzielonych plików leżą w katalogu roboczym; pliki
+            // niedzielone pobierają się wprost do katalogu docelowego, bo
+            // pobrany plik jest już wynikiem.
+            let raw_base = if file_info.is_split() {
+                work_base
+            } else {
+                output_base
+            };
+            let owned_raw = Self::open_file_dir(raw_base, file_info)?;
+            let raw_dir = match (&file_info.directory, &owned_raw) {
+                (None, _) => Some(raw_base),
+                (Some(_), Some(d)) => Some(d),
+                (Some(_), None) => None,
+            };
+
+            let Some(raw_dir) = raw_dir else {
+                // Nie ma jeszcze katalogu, więc nie ma też żadnego archiwum.
+                for dl_i in 0..file_info.download_count() {
+                    dl_tasks.push_back(DownloadParams {
+                        file_index: f_i,
+                        download_index: dl_i,
+                        start_offset: 0,
+                    });
+
+                    *remain += 1;
+                }
+                continue;
+            };
+
             for dl_i in 0..file_info.download_count() {
                 check_cancel(cancel_signal)?;
 
-                // Completed raw download.
+                // Kompletne archiwum.
                 let path = file_info.download_name(dl_i);
-                if let Some(m) = stat_if_exists(directory, Path::new(&path))? {
+                if let Some(m) = stat_if_exists(raw_dir, Path::new(&path))? {
                     dl_bytes += m.len();
                     continue;
                 }
 
                 if !file_info.is_split() {
-                    // Unverified, but completed raw download of unsplit file.
+                    // Pobrane w całości, ale jeszcze niesprawdzone.
                     let verify_path = format!("{path}.{VERIFY_EXT}");
-                    if let Some(m) = stat_if_exists(directory, Path::new(&verify_path))? {
+                    if let Some(m) = stat_if_exists(raw_dir, Path::new(&verify_path))? {
                         dl_bytes += m.len();
                         continue;
                     }
                 }
 
-                // Incomplete raw download.
+                // Przerwane pobieranie.
                 let download_path = format!("{path}.{DOWNLOAD_EXT}");
-                let download_size = stat_if_exists(directory, Path::new(&download_path))?
+                let download_size = stat_if_exists(raw_dir, Path::new(&download_path))?
                     .map(|m| m.len())
                     .unwrap_or_default();
 
@@ -514,8 +630,14 @@ impl Downloader {
         Ok(())
     }
 
+    /// Rozpakowuje archiwum z `work_dir` do pliku w `out_dir`.
+    ///
+    /// Oba katalogi mogą być tym samym katalogiem. Gdy nie są, plik tymczasowy
+    /// powstaje po stronie `out_dir`, więc zmiana nazwy nie przekracza granicy
+    /// systemu plików.
     fn extract(
-        directory: &Arc<Dir>,
+        work_dir: &Arc<Dir>,
+        out_dir: &Dir,
         firmware: &FirmwareInfo,
         file_index: usize,
         progress_tx: mpsc::Sender<ProgressMessage>,
@@ -530,7 +652,7 @@ impl Downloader {
         // as a single concatenated file and then fix the file offsets in memory
         // so that it looks like a regular zip.
         let opener = SubdirOpener {
-            dir: directory.clone(),
+            dir: work_dir.clone(),
             paths: (0..file_info.download_count())
                 .map(|i| PathBuf::from(file_info.download_name(i)))
                 .collect(),
@@ -602,7 +724,7 @@ impl Downloader {
         let mut reader = entry.verifying_reader(reader);
 
         let extract_path = format!("{}.{EXTRACT_EXT}", file_info.name);
-        let mut file = directory
+        let mut file = out_dir
             .create(&extract_path)
             .with_context(|| format!("Failed to create file: {extract_path}"))?;
         let mut buf = [0u8; 8192];
@@ -635,8 +757,8 @@ impl Downloader {
 
         drop(file);
 
-        directory
-            .rename(&extract_path, directory, &file_info.name)
+        out_dir
+            .rename(&extract_path, out_dir, &file_info.name)
             .with_context(|| {
                 format!("Failed to move file: {extract_path} -> {}", file_info.name)
             })?;
@@ -667,8 +789,10 @@ impl Downloader {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn post_process(
-        base_directory: Arc<Dir>,
+        output_base: Arc<Dir>,
+        work_base: Arc<Dir>,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
         keep_raw: bool,
@@ -681,19 +805,18 @@ impl Downloader {
         task::spawn_blocking(move || {
             let file_info = &firmware.files[file_index];
 
-            let directory = if let Some(name) = &file_info.directory {
-                base_directory
-                    .open_dir(name)
-                    .map(Arc::new)
-                    .with_context(|| format!("Failed to open directory: {name}"))?
-            } else {
-                base_directory
-            };
-
             if file_info.is_split() {
+                // Archiwa stoją tam, gdzie je pobrano.
+                let work_dir = Self::subdir_existing(&work_base, file_info)?;
+
                 if !clean_only {
+                    // Podkatalog po stronie celu może jeszcze nie istnieć,
+                    // jeśli archiwa poszły gdzie indziej.
+                    let out_dir = Self::subdir_created(&output_base, file_info)?;
+
                     Self::extract(
-                        &directory,
+                        &work_dir,
+                        &out_dir,
                         &firmware,
                         file_index,
                         progress_tx,
@@ -701,15 +824,12 @@ impl Downloader {
                     )?;
                 }
 
-                Self::clean(&directory, &firmware, file_index, keep_raw, &cancel_signal)
+                Self::clean(&work_dir, &firmware, file_index, keep_raw, &cancel_signal)
             } else {
-                Self::verify(
-                    &directory,
-                    &firmware,
-                    file_index,
-                    progress_tx,
-                    &cancel_signal,
-                )
+                // Plik niedzielony pobiera się wprost do celu.
+                let out_dir = Self::subdir_created(&output_base, file_info)?;
+
+                Self::verify(&out_dir, &firmware, file_index, progress_tx, &cancel_signal)
             }
         })
         .await??;
@@ -717,8 +837,10 @@ impl Downloader {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn post_process_task(
-        base_directory: Arc<Dir>,
+        output_base: Arc<Dir>,
+        work_base: Arc<Dir>,
         firmware: Arc<FirmwareInfo>,
         file_index: usize,
         keep_raw: bool,
@@ -726,7 +848,8 @@ impl Downloader {
         progress_tx: mpsc::Sender<ProgressMessage>,
     ) -> TaskResult {
         let result = Self::post_process(
-            base_directory,
+            output_base,
+            work_base,
             firmware,
             file_index,
             keep_raw,
@@ -741,7 +864,7 @@ impl Downloader {
         // Write version info file. This is not cancellable because it's a
         // single write operation.
         task::spawn_blocking({
-            let directory = self.directory.clone();
+            let directory = self.output.clone();
             let car = self.car.clone();
             let firmware = self.firmware.clone();
 
@@ -753,11 +876,12 @@ impl Downloader {
             let cancel_on_drop = CancelOnDrop::new();
             let cancel_signal = cancel_on_drop.handle();
 
-            let base_directory = self.directory.clone();
+            let output = self.output.clone();
+            let work = self.work_dir().clone();
             let firmware = self.firmware.clone();
 
             task::spawn_blocking(move || {
-                Self::compute_initial_state(&base_directory, &firmware, &cancel_signal)
+                Self::compute_initial_state(&output, &work, &firmware, &cancel_signal)
             })
             .await??
         };
@@ -796,8 +920,17 @@ impl Downloader {
                     params.file_index, params.download_index,
                 );
                 dl_running += 1;
+
+                // Archiwum dzielonego pliku idzie do katalogu roboczego;
+                // niedzielony plik jest już wynikiem, więc ląduje w celu.
+                let base = if self.firmware.files[params.file_index].is_split() {
+                    self.work_dir().clone()
+                } else {
+                    self.output.clone()
+                };
+
                 tasks.spawn(Self::download_task(
-                    self.directory.clone(),
+                    base,
                     self.client.clone(),
                     self.firmware.clone(),
                     params.file_index,
@@ -816,7 +949,8 @@ impl Downloader {
                 debug!("[PostProcess#{}] Task starting", params.file_index);
                 pp_running += 1;
                 tasks.spawn(Self::post_process_task(
-                    self.directory.clone(),
+                    self.output.clone(),
+                    self.work_dir().clone(),
                     self.firmware.clone(),
                     params.file_index,
                     self.keep_raw,
