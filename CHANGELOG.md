@@ -7,6 +7,10 @@
     to update the actual links at the bottom of the file.
 -->
 
+### Unreleased
+
+* Split the crate into a library and a binary so that other frontends can reuse the client, downloader, and verifier
+
 ### Version 1.2.0
 
 * Add additional usage information to the footer of `--help` output ([PR #67])
