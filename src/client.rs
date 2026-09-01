@@ -539,6 +539,12 @@ pub struct NuClientBuilder {
     ignore_tls_validation: bool,
 }
 
+impl Default for NuClientBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NuClientBuilder {
     pub fn new() -> Self {
         Self {

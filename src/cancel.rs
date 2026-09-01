@@ -11,6 +11,12 @@ use std::{
 
 pub struct CancelOnDrop(Arc<AtomicBool>);
 
+impl Default for CancelOnDrop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CancelOnDrop {
     pub fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))

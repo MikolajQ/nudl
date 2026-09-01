@@ -1,15 +1,50 @@
 // SPDX-FileCopyrightText: 2024-2026 Andrew Gunnerson
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{path::PathBuf, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
 
 use anyhow::bail;
 use tracing::Level;
 use winnow_args::{Args, Subcommand, ValueEnum, complete::Shell};
 
-use crate::Selector;
+use crate::client::CarInfo;
 
 const MAX_CONCURRENCY: u8 = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selector {
+    Model(String),
+    Name(String),
+    Version(String),
+}
+
+impl Selector {
+    pub fn all_for_car(car: &CarInfo) -> Vec<Self> {
+        let mut result = vec![Self::Model(car.id.clone()), Self::Name(car.name.clone())];
+
+        result.extend(car.versions.iter().cloned().map(Self::Version));
+
+        result
+    }
+
+    pub fn matches_car(&self, car: &CarInfo) -> bool {
+        match self {
+            Self::Model(m) => car.id == *m,
+            Self::Name(n) => car.name == *n,
+            Self::Version(v) => car.versions.contains(v),
+        }
+    }
+}
+
+impl fmt::Display for Selector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Model(m) => write!(f, "-m {m}"),
+            Self::Name(n) => write!(f, "-n \"{n}\""),
+            Self::Version(v) => write!(f, "-v {v}"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Concurrency(pub u8);
