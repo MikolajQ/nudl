@@ -254,6 +254,19 @@ impl Downloader {
             .with_context(|| format!("Failed to open directory: {name}"))
     }
 
+    /// Otwiera podkatalog pliku, godząc się z tym, że może go nie być.
+    fn subdir_optional(base: &Arc<Dir>, file_info: &FileInfo) -> Result<Option<Arc<Dir>>> {
+        let Some(name) = &file_info.directory else {
+            return Ok(Some(base.clone()));
+        };
+
+        match base.open_dir(name) {
+            Ok(d) => Ok(Some(Arc::new(d))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("Failed to open directory: {name}")),
+        }
+    }
+
     /// Otwiera podkatalog pliku, tworząc go w razie potrzeby.
     fn subdir_created(base: &Arc<Dir>, file_info: &FileInfo) -> Result<Arc<Dir>> {
         let Some(name) = &file_info.directory else {
@@ -806,8 +819,18 @@ impl Downloader {
             let file_info = &firmware.files[file_index];
 
             if file_info.is_split() {
-                // Archiwa stoją tam, gdzie je pobrano.
-                let work_dir = Self::subdir_existing(&work_base, file_info)?;
+                // Archiwa stoją tam, gdzie je pobrano. Przy samym sprzątaniu
+                // może ich już nie być — wynik stoi w celu z poprzedniego
+                // przebiegu, a katalog roboczy zdążył zniknąć. Nie ma wtedy
+                // czego kasować i nie jest to błąd.
+                let work_dir = if clean_only {
+                    match Self::subdir_optional(&work_base, file_info)? {
+                        Some(dir) => dir,
+                        None => return Ok(()),
+                    }
+                } else {
+                    Self::subdir_existing(&work_base, file_info)?
+                };
 
                 if !clean_only {
                     // Podkatalog po stronie celu może jeszcze nie istnieć,
