@@ -961,7 +961,6 @@ dependencies = [
  "hex-literal",
  "indicatif",
  "jiff",
- "rawzip",
  "reqwest",
  "rustls",
  "serde",
@@ -974,7 +973,6 @@ dependencies = [
  "unicode-width",
  "urlencoding",
  "winnow-args",
- "zipunsplitlib",
 ]
 
 [[package]]
@@ -1065,12 +1063,6 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
-
-[[package]]
-name = "rawzip"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac9999039f74cd73c03158cddfe4362991703c74efe5ce5c8073026f80a5e48c"
 
 [[package]]
 name = "redox_syscall"
@@ -2263,14 +2255,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "zipunsplitlib"
-version = "1.0.0"
-source = "git+https://github.com/chenxiaolong/zipunsplit.git?tag=v1.0.0#ca8f56f167477c9e6733db46f2b329386b33f7fb"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]

@@ -3,17 +3,16 @@
 
 use std::{
     collections::VecDeque,
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    io::{self, BufRead, BufReader, Read, SeekFrom, Write},
+    path::Path,
+    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use crc32fast::Hasher;
-use flate2::read::DeflateDecoder;
-use rawzip::{CompressionMethod, RECOMMENDED_BUFFER_SIZE, ZipArchive};
+use flate2::bufread::DeflateDecoder;
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -23,10 +22,6 @@ use tokio::{
 };
 use tokio_stream::StreamExt;
 use tracing::{debug, trace, warn};
-use zipunsplitlib::{
-    file::{JoinedFile, MemoryCowFile, Opener},
-    split,
-};
 
 use crate::{
     cancel::{CancelOnDrop, check_cancel},
@@ -86,8 +81,8 @@ struct InitialState {
     /// Complete set of remaining download tasks.
     dl_tasks: VecDeque<DownloadParams>,
     /// Initial set of post-processing tasks that can be immediately executed.
-    /// As download tasks complete and the remaining download count for a file
-    /// in `dl_remain` drops to zero, more post-processing tasks will be added.
+    /// More are added as downloads complete: for a split file as soon as its
+    /// first part is on disk, for an unsplit file once it is complete.
     pp_tasks: VecDeque<PostProcessParams>,
 }
 
@@ -103,19 +98,333 @@ pub enum ProgressMessage {
     PostProcess(u64),
 }
 
-struct SubdirOpener {
-    dir: Arc<Dir>,
-    paths: Vec<PathBuf>,
+/// Co ile sprawdzać anulowanie, czekając na kolejną część archiwum.
+const PART_WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// Bufor odczytu części i zapisu wyniku. Duże kawałki, bo wynik ląduje
+/// zwykle na wolnym nośniku USB.
+const EXTRACT_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// Znacznik na początku pierwszej części archiwum dzielonego. Ma tę samą
+/// wartość co opcjonalny deskryptor danych.
+const MAGIC_SPLIT: [u8; 4] = *b"PK\x07\x08";
+const MAGIC_LOCAL: [u8; 4] = *b"PK\x03\x04";
+const MAGIC_CD: [u8; 4] = *b"PK\x01\x02";
+
+const ZIP_FLAG_ENCRYPTED: u16 = 1 << 0;
+const ZIP_FLAG_DATA_DESCRIPTOR: u16 = 1 << 3;
+const ZIP_METHOD_STORE: u16 = 0;
+const ZIP_METHOD_DEFLATE: u16 = 8;
+
+/// Które części archiwów leżą już w całości na dysku.
+///
+/// Rozpakowywanie czyta części po kolei i czeka tu na następną, zamiast
+/// czekać na komplet. Część jest gotowa dopiero po zmianie nazwy z
+/// [`DOWNLOAD_EXT`], a ta następuje po `sync_all`.
+struct PartsReady {
+    ready: Mutex<Vec<Vec<bool>>>,
+    changed: Condvar,
 }
 
-impl Opener for SubdirOpener {
-    fn open_split(&mut self, index: usize) -> io::Result<std::fs::File> {
-        self.dir.open(&self.paths[index]).map(|f| f.into_std())
+impl PartsReady {
+    fn new(firmware: &FirmwareInfo) -> Self {
+        Self::with_counts(firmware.files.iter().map(|f| f.download_count() as usize))
     }
 
-    fn num_splits(&self) -> usize {
-        self.paths.len()
+    fn with_counts(counts: impl IntoIterator<Item = usize>) -> Self {
+        let ready = counts.into_iter().map(|n| vec![false; n]).collect();
+
+        Self {
+            ready: Mutex::new(ready),
+            changed: Condvar::new(),
+        }
     }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Vec<bool>>> {
+        self.ready.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark(&self, file_index: usize, part: u32) {
+        self.lock()[file_index][part as usize] = true;
+        self.changed.notify_all();
+    }
+
+    fn is_ready(&self, file_index: usize, part: u32) -> bool {
+        self.lock()[file_index][part as usize]
+    }
+
+    /// Czeka, aż `check` zwróci prawdę. Przerywa się przy anulowaniu.
+    fn wait_until(
+        &self,
+        cancel_signal: &AtomicBool,
+        mut check: impl FnMut(&[Vec<bool>]) -> bool,
+    ) -> io::Result<()> {
+        let mut ready = self.lock();
+
+        loop {
+            if check(&ready) {
+                return Ok(());
+            }
+
+            check_cancel(cancel_signal)?;
+
+            ready = self
+                .changed
+                .wait_timeout(ready, PART_WAIT_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn wait(&self, file_index: usize, part: u32, cancel_signal: &AtomicBool) -> io::Result<()> {
+        self.wait_until(cancel_signal, |r| r[file_index][part as usize])
+    }
+
+    fn wait_all(&self, file_index: usize, cancel_signal: &AtomicBool) -> io::Result<()> {
+        self.wait_until(cancel_signal, |r| r[file_index].iter().all(|&p| p))
+    }
+}
+
+/// Części archiwum dzielonego czytane jako jeden ciąg bajtów.
+///
+/// Archiwa Hyundaia i Kii to dzielone ZIP-y z czasów DOS-a z jednym plikiem
+/// w środku: znacznik części, nagłówek lokalny, a potem dane biegną bez
+/// przerw przez kolejne części aż do katalogu centralnego w ostatniej.
+/// Do rozpakowania wystarczy więc czytać części po kolei — kolejną otwieramy,
+/// gdy tylko się dopobierze, i nie trzeba czekać na resztę.
+struct PartReader<'a> {
+    dir: &'a Dir,
+    names: Vec<String>,
+    file_index: usize,
+    parts: &'a PartsReady,
+    cancel_signal: &'a AtomicBool,
+    /// Część otwarta albo następna do otwarcia.
+    index: usize,
+    current: Option<cap_std::fs::File>,
+}
+
+impl Read for PartReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            check_cancel(self.cancel_signal)?;
+
+            if let Some(file) = &mut self.current {
+                let n = file.read(buf)?;
+                if n > 0 || buf.is_empty() {
+                    return Ok(n);
+                }
+
+                self.current = None;
+                self.index += 1;
+                continue;
+            }
+
+            let Some(name) = self.names.get(self.index) else {
+                return Ok(0);
+            };
+
+            self.parts
+                .wait(self.file_index, self.index as u32, self.cancel_signal)?;
+
+            let file = self
+                .dir
+                .open(name)
+                .map_err(|e| io::Error::new(e.kind(), format!("Failed to open {name}: {e}")))?;
+
+            trace!("[PostProcess#{}] Reading part: {name}", self.file_index);
+            self.current = Some(file);
+        }
+    }
+}
+
+/// Pola nagłówka lokalnego, których potrzebuje rozpakowanie.
+#[derive(Debug)]
+struct LocalHeader {
+    flags: u16,
+    method: u16,
+    crc32: u32,
+    name: Vec<u8>,
+}
+
+impl LocalHeader {
+    /// Czyta nagłówek z początku archiwum, pomijając znacznik części.
+    fn read(reader: &mut impl Read) -> Result<Self> {
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic)?;
+
+        if magic == MAGIC_SPLIT {
+            reader.read_exact(&mut magic)?;
+        }
+        if magic != MAGIC_LOCAL {
+            bail!("Invalid zip local header magic: {magic:02x?}");
+        }
+
+        let mut fixed = [0u8; 26];
+        reader.read_exact(&mut fixed)?;
+
+        let u16_at = |i: usize| u16::from_le_bytes([fixed[i], fixed[i + 1]]);
+        let flags = u16_at(2);
+        let method = u16_at(4);
+        let crc32 = u32::from_le_bytes(fixed[10..14].try_into().unwrap());
+        let name_len = u16_at(22);
+        let extra_len = u16_at(24);
+
+        let mut name = vec![0u8; name_len.into()];
+        reader.read_exact(&mut name)?;
+
+        // Pole dodatkowe (np. zip64) nie jest potrzebne: rozmiar wyniku
+        // podaje serwer, a koniec strumienia DEFLATE wyznacza sam strumień.
+        io::copy(&mut reader.take(extra_len.into()), &mut io::sink())?;
+
+        Ok(Self {
+            flags,
+            method,
+            crc32,
+            name,
+        })
+    }
+}
+
+/// Dane pliku z archiwum. Po przeczytaniu do końca oddaje czytnik
+/// ustawiony tuż za danymi.
+enum EntryData<R: BufRead> {
+    Stored(io::Take<R>),
+    Deflated(DeflateDecoder<R>),
+}
+
+impl<R: BufRead> EntryData<R> {
+    fn into_inner(self) -> R {
+        match self {
+            Self::Stored(r) => r.into_inner(),
+            Self::Deflated(r) => r.into_inner(),
+        }
+    }
+}
+
+impl<R: BufRead> Read for EntryData<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Stored(r) => r.read(buf),
+            Self::Deflated(r) => r.read(buf),
+        }
+    }
+}
+
+/// Rozpakowuje jedyny plik archiwum z `reader` do `out_dir/name`.
+///
+/// Wynik powstaje najpierw z rozszerzeniem [`EXTRACT_EXT`] i dostaje
+/// docelową nazwę dopiero po sprawdzeniu rozmiaru i CRC32 z serwera.
+fn unpack(
+    reader: impl Read,
+    out_dir: &Dir,
+    name: &str,
+    size: u64,
+    crc32: u32,
+    progress_tx: mpsc::Sender<ProgressMessage>,
+    cancel_signal: &AtomicBool,
+) -> Result<()> {
+    let mut reader = BufReader::with_capacity(EXTRACT_BUFFER_SIZE, reader);
+
+    let header = LocalHeader::read(&mut reader)
+        .with_context(|| format!("Failed to read zip local header: {name}"))?;
+
+    if header.name != name.as_bytes() {
+        bail!(
+            "Unexpected zip entry: {:?}",
+            String::from_utf8_lossy(&header.name)
+        );
+    }
+    if header.flags & ZIP_FLAG_ENCRYPTED != 0 {
+        bail!("Encrypted zip entry: {name}");
+    }
+    // Bez deskryptora danych suma stoi w nagłówku — niezgodna znaczy, że
+    // archiwum nie jest tym, co opisuje serwer.
+    if header.flags & ZIP_FLAG_DATA_DESCRIPTOR == 0 && header.crc32 != crc32 {
+        bail!(
+            "Expected CRC32 {crc32:08X}, but have {:08X}: {name}",
+            header.crc32,
+        );
+    }
+
+    let mut data = match header.method {
+        // Przy STORE z deskryptorem danych nagłówek nie zna rozmiaru, ale
+        // dane to sam wynik, więc wystarczy rozmiar z serwera.
+        ZIP_METHOD_STORE => EntryData::Stored(reader.take(size)),
+        ZIP_METHOD_DEFLATE => EntryData::Deflated(DeflateDecoder::new(reader)),
+        m => bail!("Unsupported zip compression method {m}: {name}"),
+    };
+
+    let extract_path = format!("{name}.{EXTRACT_EXT}");
+    let mut file = out_dir
+        .create(&extract_path)
+        .with_context(|| format!("Failed to create file: {extract_path}"))?;
+
+    let mut hasher = Hasher::new();
+    let mut written = 0u64;
+    let mut buf = vec![0u8; EXTRACT_BUFFER_SIZE];
+
+    let mut progress =
+        ThrottledProgress::new(progress_tx, ProgressMessage::PostProcess, THROTTLE_DELAY);
+
+    loop {
+        check_cancel(cancel_signal)?;
+
+        let n = data
+            .read(&mut buf)
+            .with_context(|| format!("Failed to read split files: {name}"))?;
+        if n == 0 {
+            break;
+        }
+
+        hasher.update(&buf[..n]);
+        written += n as u64;
+
+        file.write_all(&buf[..n])
+            .with_context(|| format!("Failed to write data: {extract_path}"))?;
+
+        progress.update_blocking(n as u64)?;
+    }
+
+    progress.flush_blocking()?;
+
+    if written != size {
+        bail!("Expected {size} bytes, but extracted {written} bytes: {name}");
+    }
+
+    let digest = hasher.finalize();
+    if digest != crc32 {
+        bail!("Expected CRC32 {crc32:08X}, but have {digest:08X}: {name}");
+    }
+
+    // Za danymi musi być deskryptor albo katalog centralny. Kolejny
+    // nagłówek lokalny znaczyłby drugi plik w archiwum.
+    // Deskryptor bywa też bez sygnatury — zaczyna się wtedy od samej sumy.
+    let mut next = [0u8; 4];
+    data.into_inner()
+        .read_exact(&mut next)
+        .with_context(|| format!("Archive ends right after the data: {name}"))?;
+
+    let unsigned_descriptor =
+        header.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 && next == crc32.to_le_bytes();
+
+    if next == MAGIC_LOCAL {
+        bail!("Unexpected second zip entry after: {name}");
+    } else if next != MAGIC_CD && next != MAGIC_SPLIT && !unsigned_descriptor {
+        bail!("Unexpected data after zip entry {name}: {next:02x?}");
+    }
+
+    check_cancel(cancel_signal)?;
+
+    file.sync_all()
+        .with_context(|| format!("Failed to sync data: {extract_path}"))?;
+
+    drop(file);
+
+    out_dir
+        .rename(&extract_path, out_dir, name)
+        .with_context(|| format!("Failed to move file: {extract_path} -> {name}"))?;
+
+    Ok(())
 }
 
 pub struct Downloader {
@@ -125,8 +434,9 @@ pub struct Downloader {
     ///
     /// Rozdzielenie ich ma sens, gdy celem jest wolny nośnik wymienny:
     /// archiwa lądują wtedy na szybkim dysku, a na nośnik trafia wyłącznie
-    /// rozpakowany wynik. Zapisów na nośnik jest przez to o połowę mniej,
-    /// a rozpakowywanie nakłada się w czasie z pobieraniem kolejnych archiwów.
+    /// rozpakowany wynik. Zapisów na nośnik jest przez to o połowę mniej.
+    /// Rozpakowywanie i tak biegnie równolegle z pobieraniem: każda część
+    /// archiwum trafia do wyniku zaraz po tym, jak się dopobierze.
     work: Option<Arc<Dir>>,
     client: Arc<NuClient>,
     car: Arc<CarInfo>,
@@ -285,6 +595,7 @@ impl Downloader {
         output_base: &Dir,
         work_base: &Dir,
         firmware: &FirmwareInfo,
+        parts: &PartsReady,
         cancel_signal: &AtomicBool,
     ) -> Result<InitialState> {
         let mut dl_bytes = 0;
@@ -361,6 +672,9 @@ impl Downloader {
                 let path = file_info.download_name(dl_i);
                 if let Some(m) = stat_if_exists(raw_dir, Path::new(&path))? {
                     dl_bytes += m.len();
+                    if file_info.is_split() {
+                        parts.mark(f_i, dl_i);
+                    }
                     continue;
                 }
 
@@ -389,7 +703,15 @@ impl Downloader {
                 *remain += 1;
             }
 
-            if *remain == 0 {
+            // Archiwum dzielone rozpakowuje się od pierwszej części, nie
+            // czekając na resztę. Plik niedzielony sprawdza się w całości.
+            let ready = if file_info.is_split() {
+                parts.is_ready(f_i, 0)
+            } else {
+                *remain == 0
+            };
+
+            if ready {
                 pp_tasks.push_back(PostProcessParams {
                     file_index: f_i,
                     clean_only: false,
@@ -643,140 +965,46 @@ impl Downloader {
         Ok(())
     }
 
-    /// Rozpakowuje archiwum z `work_dir` do pliku w `out_dir`.
+    /// Rozpakowuje archiwum z `work_dir` do pliku w `out_dir`, czytając
+    /// kolejne części, gdy tylko się dopobiorą.
     ///
     /// Oba katalogi mogą być tym samym katalogiem. Gdy nie są, plik tymczasowy
     /// powstaje po stronie `out_dir`, więc zmiana nazwy nie przekracza granicy
     /// systemu plików.
     fn extract(
-        work_dir: &Arc<Dir>,
+        work_dir: &Dir,
         out_dir: &Dir,
         firmware: &FirmwareInfo,
         file_index: usize,
+        parts: &PartsReady,
         progress_tx: mpsc::Sender<ProgressMessage>,
         cancel_signal: &AtomicBool,
     ) -> Result<()> {
         let file_info = &firmware.files[file_index];
         assert!(file_info.is_split(), "#{file_index} is not a split file");
 
-        // Split files use the ancient split zip mechanism from the DOS era and
-        // there are basically no libraries or tools that support reading them.
-        // Instead, we'll create a copy-on-write virtual file that presents them
-        // as a single concatenated file and then fix the file offsets in memory
-        // so that it looks like a regular zip.
-        let opener = SubdirOpener {
-            dir: work_dir.clone(),
-            paths: (0..file_info.download_count())
-                .map(|i| PathBuf::from(file_info.download_name(i)))
+        let reader = PartReader {
+            dir: work_dir,
+            names: (0..file_info.download_count())
+                .map(|i| file_info.download_name(i))
                 .collect(),
-        };
-        let joined = JoinedFile::new(opener).context("Failed to add splits to joined view")?;
-
-        let expected_size = file_info.download_size();
-        let actual_size = joined.len();
-
-        if actual_size != expected_size {
-            bail!(
-                "Expected pieces to total {expected_size} bytes, but have {actual_size} bytes: {}",
-                file_info.path(),
-            );
-        }
-
-        let split_ranges = joined.splits();
-        let mut cow_file = MemoryCowFile::new(joined, 4096)?;
-        split::fix_offsets(&mut cow_file, &split_ranges)
-            .with_context(|| format!("Failed to fix split zip offsets: {}", file_info.path()))?;
-        cow_file.rewind()?;
-
-        check_cancel(cancel_signal)?;
-
-        let mut buffer = vec![0u8; RECOMMENDED_BUFFER_SIZE];
-        let zip = ZipArchive::from_seekable(cow_file, &mut buffer)?;
-        let mut entries = zip.entries(&mut buffer);
-        let mut entry_info = None;
-
-        while let Some(cd_entry) = entries.next_entry().context("Failed to list zip entries")? {
-            let path = cd_entry.file_path();
-            let path = str::from_utf8(path.as_bytes())
-                .with_context(|| format!("Non-UTF-8 zip entry path: {path:?}"))?;
-
-            if path == file_info.name {
-                entry_info = Some((
-                    cd_entry.wayfinder(),
-                    cd_entry.compression_method(),
-                    cd_entry.crc32(),
-                ));
-            } else {
-                bail!("Unexpected zip entry: {path:?}");
-            }
-        }
-
-        let Some((wayfinder, compression_method, crc32)) = entry_info else {
-            bail!("Missing zip entry: {}", file_info.name);
+            file_index,
+            parts,
+            cancel_signal,
+            index: 0,
+            current: None,
         };
 
-        let entry = zip
-            .get_entry(wayfinder)
-            .with_context(|| format!("Failed to open zip entry: {}", file_info.name))?;
-
-        // Only need to check the metadata field. ZipVerifier verifies the
-        // actual digest after reading to EOF.
-        if crc32 != file_info.crc32 {
-            bail!(
-                "Expected CRC32 {:08X}, but have {crc32:08X}: {}",
-                file_info.crc32,
-                file_info.name,
-            );
-        }
-
-        let reader: Box<dyn Read> = match compression_method {
-            CompressionMethod::STORE => Box::new(entry.reader()),
-            CompressionMethod::DEFLATE => Box::new(DeflateDecoder::new(entry.reader())),
-            c => bail!("Unsupported zip compression method: {c:?}"),
-        };
-        let mut reader = entry.verifying_reader(reader);
-
-        let extract_path = format!("{}.{EXTRACT_EXT}", file_info.name);
-        let mut file = out_dir
-            .create(&extract_path)
-            .with_context(|| format!("Failed to create file: {extract_path}"))?;
-        let mut buf = [0u8; 8192];
-
-        let mut progress =
-            ThrottledProgress::new(progress_tx, ProgressMessage::PostProcess, THROTTLE_DELAY);
-
-        loop {
-            check_cancel(cancel_signal)?;
-
-            let n = reader
-                .read(&mut buf)
-                .with_context(|| format!("Failed to read split files: {}", file_info.path()))?;
-            if n == 0 {
-                break;
-            }
-
-            file.write_all(&buf[..n])
-                .with_context(|| format!("Failed to write data: {extract_path}"))?;
-
-            progress.update_blocking(n as u64)?;
-        }
-
-        progress.flush_blocking()?;
-
-        check_cancel(cancel_signal)?;
-
-        file.sync_all()
-            .with_context(|| format!("Failed to sync data: {extract_path}"))?;
-
-        drop(file);
-
-        out_dir
-            .rename(&extract_path, out_dir, &file_info.name)
-            .with_context(|| {
-                format!("Failed to move file: {extract_path} -> {}", file_info.name)
-            })?;
-
-        Ok(())
+        unpack(
+            reader,
+            out_dir,
+            &file_info.name,
+            file_info.size,
+            file_info.crc32,
+            progress_tx,
+            cancel_signal,
+        )
+        .with_context(|| format!("Failed to extract: {}", file_info.path()))
     }
 
     fn clean(
@@ -810,6 +1038,7 @@ impl Downloader {
         file_index: usize,
         keep_raw: bool,
         clean_only: bool,
+        parts: Arc<PartsReady>,
         progress_tx: mpsc::Sender<ProgressMessage>,
     ) -> Result<()> {
         let cancel_on_drop = CancelOnDrop::new();
@@ -842,9 +1071,15 @@ impl Downloader {
                         &out_dir,
                         &firmware,
                         file_index,
+                        &parts,
                         progress_tx,
                         &cancel_signal,
                     )?;
+
+                    // Dane mogą się skończyć przed ostatnią częścią (sam
+                    // katalog centralny), a ta może się jeszcze pobierać.
+                    // Kasować wolno dopiero komplet.
+                    parts.wait_all(file_index, &cancel_signal)?;
                 }
 
                 Self::clean(&work_dir, &firmware, file_index, keep_raw, &cancel_signal)
@@ -868,6 +1103,7 @@ impl Downloader {
         file_index: usize,
         keep_raw: bool,
         clean_only: bool,
+        parts: Arc<PartsReady>,
         progress_tx: mpsc::Sender<ProgressMessage>,
     ) -> TaskResult {
         let result = Self::post_process(
@@ -877,6 +1113,7 @@ impl Downloader {
             file_index,
             keep_raw,
             clean_only,
+            parts,
             progress_tx,
         )
         .await;
@@ -895,6 +1132,8 @@ impl Downloader {
         })
         .await??;
 
+        let parts = Arc::new(PartsReady::new(&self.firmware));
+
         let mut state = {
             let cancel_on_drop = CancelOnDrop::new();
             let cancel_signal = cancel_on_drop.handle();
@@ -902,9 +1141,10 @@ impl Downloader {
             let output = self.output.clone();
             let work = self.work_dir().clone();
             let firmware = self.firmware.clone();
+            let parts = parts.clone();
 
             task::spawn_blocking(move || {
-                Self::compute_initial_state(&output, &work, &firmware, &cancel_signal)
+                Self::compute_initial_state(&output, &work, &firmware, &parts, &cancel_signal)
             })
             .await??
         };
@@ -978,6 +1218,7 @@ impl Downloader {
                     params.file_index,
                     self.keep_raw,
                     params.clean_only,
+                    parts.clone(),
                     self.progress_tx.clone(),
                 ));
             }
@@ -999,9 +1240,17 @@ impl Downloader {
 
                     state.dl_remain[f_i] -= 1;
 
-                    // Begin post-processing if there's nothing left to download
-                    // for this output file.
-                    if state.dl_remain[f_i] == 0 {
+                    // Archiwum dzielone zaczyna się rozpakowywać razem z
+                    // pierwszą częścią, a o kolejnych dowiaduje się z `parts`.
+                    // Plik niedzielony czeka na komplet.
+                    let begin = if self.firmware.files[f_i].is_split() {
+                        parts.mark(f_i, dl_i);
+                        dl_i == 0
+                    } else {
+                        state.dl_remain[f_i] == 0
+                    };
+
+                    if begin {
                         debug!("[Download#{f_i}:{dl_i}] Queuing post-processing task");
                         state.pp_tasks.push_back(PostProcessParams {
                             file_index: f_i,
@@ -1018,5 +1267,253 @@ impl Downloader {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+
+    use cap_std::ambient_authority;
+    use flate2::{Compression, write::DeflateEncoder};
+
+    use super::*;
+
+    const NAME: &str = "MAP.enc";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> (Self, Dir) {
+            let path = std::env::temp_dir().join(format!("nudl-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            let dir = Dir::open_ambient_dir(&path, ambient_authority()).unwrap();
+            (Self(path), dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Dane, które nie są samymi zerami, ale dobrze się kompresują.
+    fn sample(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i / 7) % 251) as u8 ^ (i % 3) as u8)
+            .collect()
+    }
+
+    /// Archiwum dzielone w kształcie tych z serwera: znacznik części,
+    /// nagłówek lokalny, dane, katalog centralny, EOCD.
+    fn archive(data: &[u8], method: u16, crc_in_header: u32, second_entry: bool) -> Vec<u8> {
+        let payload = match method {
+            ZIP_METHOD_STORE => data.to_vec(),
+            ZIP_METHOD_DEFLATE => {
+                let mut e = DeflateEncoder::new(Vec::new(), Compression::fast());
+                e.write_all(data).unwrap();
+                e.finish().unwrap()
+            }
+            _ => unreachable!(),
+        };
+
+        let local = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&MAGIC_LOCAL);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&crc_in_header.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(NAME.len() as u16).to_le_bytes());
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(NAME.as_bytes());
+            out.extend_from_slice(&[0xaa; 4]);
+        };
+
+        let mut out = MAGIC_SPLIT.to_vec();
+        local(&mut out);
+        out.extend_from_slice(&payload);
+        if second_entry {
+            local(&mut out);
+            out.extend_from_slice(&payload);
+        }
+        out.extend_from_slice(&MAGIC_CD);
+        out.extend_from_slice(&[0; 42]);
+        out.extend_from_slice(NAME.as_bytes());
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0; 18]);
+        out
+    }
+
+    fn write_parts(dir: &Dir, bytes: &[u8], part_size: usize) -> Vec<String> {
+        bytes
+            .chunks(part_size)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let name = format!("part.z{:02}", i + 1);
+                dir.write(&name, chunk).unwrap();
+                name
+            })
+            .collect()
+    }
+
+    fn progress() -> mpsc::Sender<ProgressMessage> {
+        let (tx, mut rx) = mpsc::channel(16);
+        thread::spawn(move || while rx.blocking_recv().is_some() {});
+        tx
+    }
+
+    fn run(
+        dir: &Dir,
+        names: Vec<String>,
+        parts: &PartsReady,
+        data: &[u8],
+        crc32: u32,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let reader = PartReader {
+            dir,
+            names,
+            file_index: 0,
+            parts,
+            cancel_signal: cancel,
+            index: 0,
+            current: None,
+        };
+        unpack(
+            reader,
+            dir,
+            NAME,
+            data.len() as u64,
+            crc32,
+            progress(),
+            cancel,
+        )
+    }
+
+    fn check(method: u16) {
+        let (_tmp, dir) = TempDir::new(&format!("method{method}"));
+        let data = sample(3_000_000);
+        let crc = crc32fast::hash(&data);
+        let names = write_parts(&dir, &archive(&data, method, crc, false), 100_000);
+        let parts = PartsReady::with_counts([names.len()]);
+        for i in 0..names.len() {
+            parts.mark(0, i as u32);
+        }
+
+        run(&dir, names, &parts, &data, crc, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(dir.read(NAME).unwrap(), data);
+        assert!(!dir.exists(format!("{NAME}.{EXTRACT_EXT}")));
+    }
+
+    #[test]
+    fn unpack_deflate() {
+        check(ZIP_METHOD_DEFLATE);
+    }
+
+    #[test]
+    fn unpack_store() {
+        check(ZIP_METHOD_STORE);
+    }
+
+    /// Części dochodzą po kolei, a rozpakowywanie idzie za nimi.
+    #[test]
+    fn unpack_while_parts_arrive() {
+        let (_tmp, dir) = TempDir::new("arrive");
+        let data = sample(2_000_000);
+        let crc = crc32fast::hash(&data);
+        let bytes = archive(&data, ZIP_METHOD_DEFLATE, crc, false);
+        let staging = TempDir::new("arrive-src");
+        let names = write_parts(&staging.1, &bytes, 50_000);
+        let parts = PartsReady::with_counts([names.len()]);
+        let cancel = AtomicBool::new(false);
+
+        thread::scope(|s| {
+            s.spawn(|| {
+                // Nie po kolei: każda para w odwrotnej kolejności.
+                let mut order: Vec<usize> = (0..names.len()).collect();
+                for pair in order.chunks_mut(2) {
+                    pair.reverse();
+                }
+                for i in order {
+                    thread::sleep(Duration::from_millis(2));
+                    let n = &names[i];
+                    dir.write(n, staging.1.read(n).unwrap()).unwrap();
+                    parts.mark(0, i as u32);
+                }
+            });
+
+            run(&dir, names.clone(), &parts, &data, crc, &cancel).unwrap();
+        });
+
+        assert_eq!(dir.read(NAME).unwrap(), data);
+    }
+
+    #[test]
+    fn unpack_rejects_bad_crc() {
+        let (_tmp, dir) = TempDir::new("crc");
+        let data = sample(500_000);
+        let crc = crc32fast::hash(&data);
+        // Nagłówek zgodny z serwerem, ale dane uszkodzone w środku.
+        let mut bytes = archive(&data, ZIP_METHOD_STORE, crc, false);
+        bytes[200_000] ^= 0xff;
+        let names = write_parts(&dir, &bytes, 100_000);
+        let parts = PartsReady::with_counts([names.len()]);
+        for i in 0..names.len() {
+            parts.mark(0, i as u32);
+        }
+
+        let e = run(&dir, names, &parts, &data, crc, &AtomicBool::new(false)).unwrap_err();
+        assert!(format!("{e:#}").contains("Expected CRC32"), "{e:#}");
+        assert!(!dir.exists(NAME));
+    }
+
+    #[test]
+    fn unpack_rejects_second_entry() {
+        let (_tmp, dir) = TempDir::new("second");
+        let data = sample(100_000);
+        let crc = crc32fast::hash(&data);
+        let names = write_parts(&dir, &archive(&data, ZIP_METHOD_DEFLATE, crc, true), 30_000);
+        let parts = PartsReady::with_counts([names.len()]);
+        for i in 0..names.len() {
+            parts.mark(0, i as u32);
+        }
+
+        let e = run(&dir, names, &parts, &data, crc, &AtomicBool::new(false)).unwrap_err();
+        assert!(format!("{e:#}").contains("second zip entry"), "{e:#}");
+        assert!(!dir.exists(NAME));
+    }
+
+    /// Anulowanie przerywa czekanie na część, która nie nadchodzi.
+    #[test]
+    fn unpack_cancel_while_waiting() {
+        let (_tmp, dir) = TempDir::new("cancel");
+        let data = sample(500_000);
+        let crc = crc32fast::hash(&data);
+        let names = write_parts(&dir, &archive(&data, ZIP_METHOD_STORE, crc, false), 100_000);
+        let parts = PartsReady::with_counts([names.len()]);
+        parts.mark(0, 0);
+        let cancel = AtomicBool::new(false);
+
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::SeqCst);
+            });
+
+            let e = run(&dir, names, &parts, &data, crc, &cancel).unwrap_err();
+            assert!(format!("{e:#}").contains("cancel"), "{e:#}");
+        });
+
+        assert!(!dir.exists(NAME));
     }
 }

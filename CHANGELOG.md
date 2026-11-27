@@ -11,6 +11,9 @@
 
 * Split the crate into a library and a binary so that other frontends can reuse the client, downloader, and verifier
 * Allow the downloader to keep archives in a separate working directory from the output
+* Extract split archives while they download instead of after the last part arrives
+  * Each part is unpacked as soon as it is complete, so the download no longer ends with a long extraction phase.
+  * Drops the zipunsplit and rawzip dependencies.
 
 ### Version 1.3.0
 
